@@ -21,8 +21,10 @@ use crate::{
     find::{self, FindState},
     pages::{self, PageCtx},
     permissions::{self, PermissionManager},
-    privacy,
-    settings::{SearchEngine, SettingsStore, ThemePreference},
+    privacy::{self, ClearKinds},
+    profile::{self, LaunchArgs, ProfileContext, ProfileKind, ProfileRoots},
+    session::{self, SessionSaver},
+    settings::{BrowserSettings, SearchEngine, SettingsStore, StartupMode, ThemePreference},
     storage::Storage,
     tabs::{derive_default_favicon, CloseTabOutcome, TabManager},
     ui::{self, ChromeSyncState, PageIpcEvent, UiCommand, UiConfig},
@@ -31,6 +33,11 @@ use crate::{
 
 /// Interval for checking whether inactive background tabs should be suspended.
 const SUSPEND_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// Maximum time to wait for "clear cookies and site data" at startup / exit before moving on.
+const SITE_DATA_CLEAR_TIMEOUT: Duration = Duration::from_secs(3);
+/// Minimum interval between two private windows spawned from this process (stops a page from
+/// flooding the system with processes through the forgeable Ctrl+Shift+N shortcut message).
+const PRIVATE_WINDOW_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 struct BenchStepResult {
     site_name: &'static str,
@@ -126,8 +133,13 @@ pub(crate) enum AppEvent {
     Tick,
     /// Raw IPC command string received from the top Chrome UI WebView.
     UiIpc(String),
-    /// Raw IPC message emitted inside a tab's content WebView.
-    PageIpc { tab_id: usize, payload: String },
+    /// Raw IPC message emitted inside a tab's content WebView. `source_uri` is the document URI
+    /// reported by the webview for the sender (used to reject privileged messages from web pages).
+    PageIpc {
+        tab_id: usize,
+        payload: String,
+        source_uri: String,
+    },
     /// Document title updated inside a tab's page WebView.
     TabTitleChanged { tab_id: usize, title: String },
     /// Page load started or finished inside a tab's page WebView.
@@ -138,8 +150,9 @@ pub(crate) enum AppEvent {
     },
     /// A network request was blocked by the built-in adblocker inside `tab_id`.
     AdBlocked { tab_id: usize },
-    /// A page requested opening a URL in a new window/tab (`target="_blank"` or `window.open`).
-    OpenInNewTab(String),
+    /// A page in `tab_id` requested opening a URL in a new window/tab (`target="_blank"` or
+    /// `window.open`). Subject to the popup blocker.
+    OpenInNewTab { tab_id: usize, url: String },
     /// A file download started or completed.
     DownloadUpdated,
     /// HTTPS-only mode intercepted a navigation to an insecure `http://` URL inside `tab_id`.
@@ -152,6 +165,10 @@ pub(crate) enum AppEvent {
     UiReadyTimeout,
     /// Self-test watchdog timer (~25s) in `--selftest` mode.
     SelfTestTimeout,
+    /// Startup clearing of leftover site data finished (or timed out): load the first tab.
+    StartupClearDone,
+    /// Exit-time clearing of site data finished (`cleared`) or timed out: exit now.
+    ShutdownReady { cleared: bool },
     /// Ranked omnibox suggestions and optional inline autofill computed from the in-memory cache.
     OmniboxSuggestions {
         query_id: u64,
@@ -217,7 +234,7 @@ fn ensure_active_tab_webview(
         .with_bounds(env.content_bounds)
         .with_visible(false)
         .with_background_color(ui::theme_background_rgba(
-            current_settings.theme,
+            effective_theme_pref(current_settings.theme),
             env.window,
         ))
         .with_clipboard(true)
@@ -226,6 +243,13 @@ fn ensure_active_tab_webview(
         .with_initialization_script(ui::PAGE_INIT_SCRIPT)
         .with_initialization_script(find::FIND_INIT_SCRIPT)
         .with_initialization_script(&ctx_menu_script);
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.with_asynchronous_custom_protocol(
+            crate::theme::WALLPAPER_PROTOCOL.into(),
+            crate::theme::handle_wallpaper_protocol,
+        );
+    }
     if current_settings.send_dnt_and_gpc {
         builder = builder.with_initialization_script(privacy::DNT_GPC_SCRIPT);
     }
@@ -235,6 +259,7 @@ fn ensure_active_tab_webview(
             let _ = page_ipc_proxy.send_event(AppEvent::PageIpc {
                 tab_id,
                 payload: request.body().clone(),
+                source_uri: request.uri().to_string(),
             });
         })
         .with_navigation_handler(move |nav_url: String| {
@@ -262,7 +287,10 @@ fn ensure_active_tab_webview(
             });
         })
         .with_new_window_req_handler(move |target_url: String| {
-            let _ = popup_proxy.send_event(AppEvent::OpenInNewTab(target_url));
+            let _ = popup_proxy.send_event(AppEvent::OpenInNewTab {
+                tab_id,
+                url: target_url,
+            });
             false
         })
         .with_download_started_handler(move |dl_url: String, default_path: &mut PathBuf| {
@@ -288,9 +316,10 @@ fn ensure_active_tab_webview(
         let _ = blocked_proxy.send_event(AppEvent::AdBlocked { tab_id });
     });
     permissions::attach_webview_permissions(&webview, Arc::clone(env.permissions));
+    apply_autofill_to_webview(&webview, &current_settings);
 
     // Apply active theme to the new webview
-    ui::apply_webview_theme(&webview, current_settings.theme);
+    ui::apply_webview_theme(&webview, effective_theme_pref(current_settings.theme));
 
     // Load either internal `ember://` HTML or external URL BEFORE zooming so WebView2's
     // per-origin zoom never mutates `about:blank` (shared with the UI WebView).
@@ -323,6 +352,149 @@ fn ensure_active_tab_webview(
     Ok(true)
 }
 
+/// Applies "Offer to save passwords" / "Autofill forms" to a tab webview. Private windows never
+/// offer to save passwords (their profile is deleted on close).
+fn apply_autofill_to_webview(webview: &WebView, settings: &BrowserSettings) {
+    privacy::apply_autofill_settings(
+        webview,
+        settings.offer_save_passwords && !profile::is_private(),
+        settings.autofill_enabled,
+    );
+}
+
+/// Captures the open tabs for `session.txt`.
+fn snapshot_session(tabs: &TabManager) -> session::Session {
+    let active = tabs.active_tab_id();
+    let summaries = tabs.summaries();
+    session::Session::from_tabs(
+        summaries
+            .iter()
+            .map(|t| (t.url.as_str(), t.title.as_str(), t.id == active)),
+    )
+}
+
+/// The resolved profile plus its single-instance lock (if one could be taken).
+type ResolvedProfile = (ProfileContext, Option<profile::InstanceLock>);
+
+/// Resolves which profile this process runs and takes its single-instance lock.
+/// Returns `Ok(None)` if the profile is already open in another Ember process.
+fn resolve_profile(
+    launch: &LaunchArgs,
+    selftest: bool,
+) -> Result<Option<ResolvedProfile>, Box<dyn Error>> {
+    let lock_or_warn = |dir: &std::path::Path| match profile::try_lock_dir(dir) {
+        Ok(lock) => lock.map(Some),
+        Err(err) => {
+            eprintln!("[ember][profile] could not lock {}: {err}", dir.display());
+            Some(None)
+        }
+    };
+
+    if selftest {
+        let dir = profile::temp_profile_dir(profile::SELFTEST_DIR_PREFIX);
+        std::fs::create_dir_all(&dir)?;
+        let lock = lock_or_warn(&dir).flatten();
+        let ctx = ProfileContext {
+            name: String::from(profile::DEFAULT_PROFILE),
+            kind: ProfileKind::SelfTest,
+            config_dir: dir.clone(),
+            data_dir: dir,
+            roots: None,
+        };
+        return Ok(Some((ctx, lock)));
+    }
+
+    let roots = ProfileRoots::resolve()?;
+    let name = launch.profile.as_deref().map_or_else(
+        || String::from(profile::DEFAULT_PROFILE),
+        |n| roots.canonical_name(n),
+    );
+    let (config_dir, data_dir) = roots.dirs_for(&name);
+    profile::sweep_stale_temp_dirs_async();
+
+    if launch.private {
+        let dir = profile::temp_profile_dir(profile::PRIVATE_DIR_PREFIX);
+        std::fs::create_dir_all(&dir)?;
+        let lock = lock_or_warn(&dir).flatten();
+        profile::seed_private_config(&config_dir, &dir);
+        profile::seed_filters(&data_dir.join("filters"), &dir.join("filters"));
+        let ctx = ProfileContext {
+            name,
+            kind: ProfileKind::Private,
+            config_dir: dir.clone(),
+            data_dir: dir,
+            roots: Some(roots),
+        };
+        return Ok(Some((ctx, lock)));
+    }
+
+    std::fs::create_dir_all(&config_dir)?;
+    std::fs::create_dir_all(&data_dir)?;
+    let Some(lock) = lock_or_warn(&data_dir) else {
+        return Ok(None);
+    };
+    if !profile::is_default_profile(&name) {
+        profile::seed_filters(&roots.data_root.join("filters"), &data_dir.join("filters"));
+    }
+    let ctx = ProfileContext {
+        name,
+        kind: ProfileKind::Normal,
+        config_dir,
+        data_dir,
+        roots: Some(roots),
+    };
+    Ok(Some((ctx, lock)))
+}
+
+/// Opens existing profile `raw` in its own window (no-op for the current profile).
+fn open_profile_window(ctx: &ProfileContext, raw: &str) {
+    if ctx.kind != ProfileKind::Normal {
+        return;
+    }
+    let Some(roots) = &ctx.roots else {
+        return;
+    };
+    let Some(name) = profile::validate_profile_name(raw)
+        .ok()
+        .and_then(|n| roots.find_existing(&n))
+    else {
+        profile::set_flash(format!("There is no profile named \"{}\".", raw.trim()));
+        return;
+    };
+    if name.eq_ignore_ascii_case(&ctx.name) {
+        return;
+    }
+    if let Err(err) = profile::spawn_profile_window(&name) {
+        profile::set_flash(format!("Could not open \"{name}\": {err}"));
+    }
+}
+
+/// Opens a private window, at most once per [`PRIVATE_WINDOW_MIN_INTERVAL`].
+fn open_private_window(ctx: &ProfileContext, last_spawn: &mut Option<Instant>) {
+    if ctx.kind == ProfileKind::SelfTest {
+        return;
+    }
+    let now = Instant::now();
+    if last_spawn.is_some_and(|t| now.saturating_duration_since(t) < PRIVATE_WINDOW_MIN_INTERVAL) {
+        return;
+    }
+    *last_spawn = Some(now);
+    if let Err(err) = profile::spawn_private_window(&ctx.name) {
+        eprintln!("[ember] failed to open a private window: {err}");
+    }
+}
+
+/// Sends `event` after `delay` from a helper thread (timeouts for async WebView2 operations).
+fn send_event_after(proxy: &EventLoopProxy<AppEvent>, delay: Duration, event: AppEvent) {
+    let proxy = proxy.clone();
+    let _ = thread::Builder::new()
+        .name(String::from("ember-timeout"))
+        .spawn(move || {
+            thread::sleep(delay);
+            let _ = proxy.send_event(event);
+        });
+}
+
 fn load_target_into_webview(webview: &WebView, url: &str, ctx: &PageCtx<'_>) {
     if let Some((_, html)) = pages::render_internal_page(url, ctx) {
         let _ = webview.load_html(&html);
@@ -337,31 +509,119 @@ fn resolve_zoom_for_url(storage: &Storage, url: &str) -> f64 {
         .unwrap_or(1.0)
 }
 
+/// Escapes text for safe inclusion in HTML element content / attribute values.
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Minimal inline page shown when an omnibox navigation targets a URL blocked by the ad blocker.
+fn blocked_notice_html(url: &str) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Blocked</title>\
+         <style>body{{font-family:system-ui,'Segoe UI',sans-serif;margin:0;min-height:100vh;\
+         display:flex;align-items:center;justify-content:center;background:#f8f9fa;color:#202124}}\
+         @media (prefers-color-scheme: dark){{body{{background:#202124;color:#e8eaed}}}}\
+         main{{max-width:640px;padding:24px}}h1{{font-size:20px;font-weight:600;margin:0 0 12px}}\
+         code{{word-break:break-all;opacity:.85}}</style></head><body><main>\
+         <h1>Blocked by Ember's ad blocker</h1><p><code>{}</code></p>\
+         <p>This address matches a filter list rule. Pause the shield to open it.</p>\
+         </main></body></html>",
+        html_escape(url)
+    )
+}
+
+/// Shows the inline "blocked by the ad blocker" notice in the active tab for `target_url`.
+fn show_blocked_notice(tabs: &mut TabManager, env: &mut WebViewEnv<'_>, target_url: &str) {
+    if tabs.active_tab_needs_webview().is_some() {
+        // Materialize with a blank document instead of the tab's previous URL.
+        if let Some(active) = tabs.active_tab_mut() {
+            active.url = String::from("about:blank");
+            active.pending_scroll_restore = false;
+        }
+        let _ = ensure_active_tab_webview(tabs, env);
+    }
+    let html = blocked_notice_html(target_url);
+    if let Some(active) = tabs.active_tab_mut() {
+        active.url = target_url.to_owned();
+        active.title = String::from("Blocked");
+        active.favicon_url = None;
+        active.is_loading = false;
+        active.showing_blocked_notice = true;
+        active.scroll_position = (0.0, 0.0);
+        active.pending_scroll_restore = false;
+        if let Some(webview) = &active.webview {
+            let _ = webview.zoom(1.0);
+            let _ = webview.load_html(&html);
+            let _ = webview.focus();
+        }
+    }
+}
+
+/// Navigates the active tab to `raw_input` (omnibox-style input). Returns `true` if the active
+/// tab started loading the target (not redirected to a singleton page and not blocked).
 fn navigate_active_tab(
     tabs: &mut TabManager,
     env: &mut WebViewEnv<'_>,
     find_state: &mut FindState,
     raw_input: &str,
-) {
-    let mut target_url = ui::normalize_omnibox_input(raw_input, env.settings.get().search_engine);
+) -> bool {
+    // `ember://warning?url=...` must keep its query (normalization canonicalizes it away).
+    let mut target_url = if pages::is_internal_url(raw_input)
+        && pages::canonical_internal_url(raw_input) == Some(pages::WARNING_URL)
+        && pages::warning_target(raw_input).is_some()
+    {
+        raw_input.trim().to_owned()
+    } else {
+        ui::normalize_omnibox_input(raw_input, env.settings.get().search_engine)
+    };
     if let Some(canonical) = pages::is_singleton_internal_url(&target_url) {
         tabs.open_or_focus_internal_page(canonical);
         let _ = ensure_active_tab_webview(tabs, env);
-        return;
+        return false;
     }
     if env.settings.should_intercept_http(&target_url) {
         target_url = pages::warning_url_for(&target_url);
     }
-    if !pages::is_internal_url(&target_url) && env.adblocker.should_block(&target_url) {
-        return;
-    }
+    let active_id = tabs.active_tab_id();
+    tabs.set_pending_typed_url(active_id, None);
 
     find_state.active_match = 0;
     find_state.total_matches = 0;
 
-    let _ = ensure_active_tab_webview(tabs, env);
-    let active_id = tabs.active_tab_id();
+    if !pages::is_internal_url(&target_url) && env.adblocker.should_block(&target_url) {
+        show_blocked_notice(tabs, env, &target_url);
+        return false;
+    }
+
     tabs.reset_blocked_count(active_id);
+
+    if tabs.active_tab_needs_webview().is_some() {
+        // Suspended / lazily-created tab: point it at the new target BEFORE materializing so
+        // only the new URL is loaded (not the stale one first).
+        if let Some(active) = tabs.active_tab_mut() {
+            active.url.clone_from(&target_url);
+            active.favicon_url = derive_default_favicon(&target_url);
+            active.scroll_position = (0.0, 0.0);
+            active.pending_scroll_restore = false;
+            active.showing_blocked_notice = false;
+        }
+        let _ = ensure_active_tab_webview(tabs, env);
+        if let Some(webview) = tabs.active_tab().and_then(|t| t.webview.as_ref()) {
+            let _ = webview.focus();
+        }
+        return true;
+    }
 
     let zoom_factor = resolve_zoom_for_url(env.storage, &target_url);
     let page_ctx = env.page_ctx();
@@ -370,6 +630,7 @@ fn navigate_active_tab(
         active.url.clone_from(&target_url);
         active.favicon_url = derive_default_favicon(&target_url);
         active.scroll_position = (0.0, 0.0);
+        active.showing_blocked_notice = false;
 
         if let Some((title, html)) = pages::render_internal_page(&target_url, &page_ctx) {
             active.title = title;
@@ -388,6 +649,7 @@ fn navigate_active_tab(
             }
         }
     }
+    true
 }
 
 fn reload_active_tab(
@@ -396,24 +658,84 @@ fn reload_active_tab(
     settings: &SettingsStore,
     adblocker: &Adblocker,
 ) {
-    if let Some(active) = tabs.active_tab_mut() {
-        active.blocked_count = 0;
-        let url = active.url.clone();
+    let active_id = tabs.active_tab_id();
+    reload_tab(tabs, active_id, storage, settings, adblocker);
+}
+
+/// Reloads `tab_id` (re-rendering internal pages / the blocked notice from current state).
+fn reload_tab(
+    tabs: &mut TabManager,
+    tab_id: usize,
+    storage: &Storage,
+    settings: &SettingsStore,
+    adblocker: &Adblocker,
+) {
+    if let Some(tab) = tabs.get_tab_mut(tab_id) {
+        tab.blocked_count = 0;
+        let url = tab.url.clone();
         let page_ctx = PageCtx {
             storage,
             settings,
             adblocker,
         };
-        if let Some((title, html)) = pages::render_internal_page(&url, &page_ctx) {
-            active.title = title;
-            active.is_loading = false;
-            if let Some(webview) = &active.webview {
+        if tab.showing_blocked_notice {
+            if adblocker.should_block(&url) {
+                if let Some(webview) = &tab.webview {
+                    let _ = webview.load_html(&blocked_notice_html(&url));
+                }
+            } else {
+                tab.showing_blocked_notice = false;
+                tab.is_loading = true;
+                if let Some(webview) = &tab.webview {
+                    let _ = webview.load_url(&url);
+                }
+            }
+        } else if let Some((title, html)) = pages::render_internal_page(&url, &page_ctx) {
+            tab.title = title;
+            tab.is_loading = false;
+            if let Some(webview) = &tab.webview {
                 let _ = webview.load_html(&html);
             }
-        } else if let Some(webview) = &active.webview {
+        } else if let Some(webview) = &tab.webview {
             let _ = webview.reload();
         }
     }
+}
+
+/// Opens `raw_input` (omnibox-style input, e.g. the homepage or a CLI argument) in a new tab,
+/// normalizing it first. Singleton internal pages are focused instead of duplicated when
+/// `activate` is set. Returns the tab ID.
+fn open_input_in_new_tab(
+    tabs: &mut TabManager,
+    raw_input: &str,
+    engine: SearchEngine,
+    activate: bool,
+) -> usize {
+    let normalized = ui::normalize_omnibox_input(raw_input, engine);
+    if activate {
+        if let Some(canonical) = pages::is_singleton_internal_url(&normalized) {
+            return tabs.open_or_focus_internal_page(canonical).0;
+        }
+    }
+    tabs.create_tab(&normalized, activate)
+}
+
+/// Resets per-tab find state when the active tab changes. Returns `true` if the previous tab
+/// may still show find highlights that should be cleared.
+fn reset_find_state_for_tab_change(
+    find_state: &mut FindState,
+    prev_tab: usize,
+    new_tab: usize,
+) -> bool {
+    if prev_tab == new_tab {
+        return false;
+    }
+    let had_find =
+        find_state.is_open || find_state.total_matches > 0 || find_state.active_match > 0;
+    find_state.is_open = false;
+    find_state.active_match = 0;
+    find_state.total_matches = 0;
+    had_find
 }
 
 fn adjust_active_tab_zoom<F>(tabs: &TabManager, storage: &Storage, f: F)
@@ -443,13 +765,24 @@ fn sync_chrome_ui(
     storage: &Storage,
     adblocker: &Adblocker,
     settings: &SettingsStore,
-    find_state: &FindState,
+    find_state: &mut FindState,
     downloads: &Arc<Mutex<DownloadManager>>,
 ) {
+    // Find state is per tab: every active-tab change (switch/close/new/reopen/duplicate) ends
+    // in a UI sync, so detect it here, clear the old tab's highlights and reset the find bar.
+    static FIND_OWNER_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let active_id = tabs.active_tab_id();
+    let prev_find_tab = FIND_OWNER_TAB.swap(active_id, std::sync::atomic::Ordering::Relaxed);
+    if reset_find_state_for_tab_change(find_state, prev_find_tab, active_id) {
+        if let Some(webview) = tabs.get_tab(prev_find_tab).and_then(|t| t.webview.as_ref()) {
+            let _ = webview.evaluate_script(find::build_clear_find_script());
+        }
+    }
+
     let summaries = tabs.summaries();
     let appearance = {
         let mut app = ui::query_window_appearance(window);
-        app.is_dark = settings.get().theme.resolve_is_dark(app.is_dark);
+        app.is_dark = effective_theme_pref(settings.get().theme).resolve_is_dark(app.is_dark);
         app
     };
 
@@ -513,24 +846,33 @@ fn sync_chrome_ui(
     let _ = chrome_webview.zoom(1.0);
     let script = ui::build_state_sync_script(&sync_state);
     let _ = chrome_webview.evaluate_script(&script);
+    session::notify_tabs_changed();
 
+    let base_title = profile::window_title_base();
     if let Some(active) = tabs.active_tab() {
         let title = if active.title.trim().is_empty() {
-            String::from("Ember")
+            base_title
         } else {
-            format!("{} - Ember", active.title)
+            format!("{} - {base_title}", active.title)
         };
         window.set_title(&title);
     } else {
-        window.set_title("Ember");
+        window.set_title(&base_title);
     }
 }
 
 /// Runs the Ember browser application event loop.
 pub fn run() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let launch = profile::parse_launch_args(args.iter().skip(1))?;
+    if let Some(dir) = &launch.cleanup_dir {
+        // Helper process started by a closing private window: delete its data and exit.
+        profile::run_cleanup_helper(dir);
+        return Ok(());
+    }
+
     let _webview_version = ui::ensure_webview_runtime()?;
 
-    let args: Vec<String> = std::env::args().collect();
     let selftest_mode = args.iter().any(|a| a == "--selftest");
     #[cfg(debug_assertions)]
     let open_ui_devtools_on_start = args.iter().any(|a| a == "--ui-devtools")
@@ -539,28 +881,36 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let _ = Storage::ensure_default_logs_dir();
 
-    let selftest_temp_dir = if selftest_mode {
-        let dir = std::env::temp_dir().join(format!("ember_selftest_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        Some(dir)
-    } else {
-        None
+    // Each profile (and each private window / self-test) runs in its own process. The lock is
+    // held until the process exits so two processes never share one profile's files.
+    let Some((profile_ctx, _instance_lock)) = resolve_profile(&launch, selftest_mode)? else {
+        ui::show_fatal_error(
+            "Ember",
+            "This profile is already open in another Ember window.",
+        );
+        return Ok(());
     };
+    let selftest_temp_dir =
+        (profile_ctx.kind == ProfileKind::SelfTest).then(|| profile_ctx.data_dir.clone());
 
-    let storage = match &selftest_temp_dir {
-        Some(dir) => Storage::with_base_dir(dir.clone())?,
-        None => Storage::init()?,
-    };
-    let settings = match &selftest_temp_dir {
-        Some(dir) => SettingsStore::with_config_dir(dir.clone())?,
-        None => SettingsStore::init()?,
-    };
+    let storage = Storage::with_base_dir(profile_ctx.data_dir.clone())?;
+    let settings = SettingsStore::with_config_dir(profile_ctx.config_dir.clone())?;
+    if profile_ctx.is_private() {
+        storage.set_history_paused(true);
+    }
+    profile::set_current(profile_ctx.clone());
+    if let Some(config_dir) = settings.config_path().parent() {
+        crate::theme::init(config_dir);
+        crate::newtab::init(config_dir);
+    }
     let init_settings = settings.get();
     let adblocker = Adblocker::with_filters_dir(
         storage.filters_dir(),
         init_settings.easylist_enabled,
         init_settings.easyprivacy_enabled,
     );
+    // Honour the persisted global toggle (bench mode overrides it per step below).
+    adblocker.set_enabled(init_settings.adblock_enabled);
     adblocker.set_privacy_flags(
         init_settings.send_dnt_and_gpc,
         init_settings.block_third_party_cookies,
@@ -575,12 +925,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let proxy = event_loop.create_proxy();
 
     let builder = WindowBuilder::new()
-        .with_title(&ui_config.title)
+        .with_title(profile::window_title_base())
         .with_inner_size(LogicalSize::new(ui_config.width, ui_config.height))
-        .with_min_inner_size(LogicalSize::new(480.0, 320.0));
+        .with_min_inner_size(LogicalSize::new(480.0, 320.0))
+        .with_window_icon(crate::brand::icon(crate::brand::WINDOW_ICON_SIZE));
     let window = ui::configure_window_builder(builder).build(&event_loop)?;
     ui::install_window_frame(&window);
-    ui::apply_theme_preference(&window, init_settings.theme);
+    // Light/dark actually in effect (the custom theme's mode can override Settings).
+    let mut applied_theme_pref = effective_theme_pref(init_settings.theme);
+    ui::apply_theme_preference(&window, applied_theme_pref);
 
     let (initial_chrome_bounds, mut current_content_bounds) =
         ui::compute_layout_bounds(window.inner_size(), window.scale_factor());
@@ -593,18 +946,56 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .with_transparent(true)
         .with_hotkeys_zoom(false)
         .with_devtools(cfg!(debug_assertions))
-        .with_html(ui::CHROME_HTML)
+        .with_initialization_script(&profile_ctx.chrome_init_script())
+        .with_html(crate::theme::inject_wallpaper_runtime(
+            &crate::theme::inject_style(ui::CHROME_HTML, &crate::theme::current().chrome_css()),
+            &crate::theme::chrome_wallpaper_json(),
+        ))
+        .with_asynchronous_custom_protocol(
+            crate::theme::WALLPAPER_PROTOCOL.into(),
+            crate::theme::handle_wallpaper_protocol,
+        )
         .with_ipc_handler(move |request| {
             let _ = ipc_proxy.send_event(AppEvent::UiIpc(request.body().clone()));
         })
         .build_as_child(&window)?;
     let _ = chrome_webview.zoom(1.0);
     ui::bring_chrome_webview_to_front(&window);
-    ui::apply_webview_theme(&chrome_webview, init_settings.theme);
+    ui::apply_webview_theme(&chrome_webview, applied_theme_pref);
 
     #[cfg(debug_assertions)]
     if open_ui_devtools_on_start {
         chrome_webview.open_devtools();
+    }
+
+    // Host state for the animated wallpaper runtime (paused when unfocused / minimized).
+    let mut window_focused = true;
+    // tao reports `Focused(false)` whenever keyboard focus moves into a child WebView, and
+    // never reports the matching `Focused(true)`, so focus is re-checked against the OS
+    // foreground window instead (see `FocusPoll`).
+    let mut focus_poll = FocusPoll::default();
+    let mut wallpaper_needs_focus = crate::theme::current().animates_focus_only();
+    store_window_logical_height(&window);
+    let mut window_minimized = false;
+    // "Clear cookies and site data when Ember closes": the data is cleared at exit (see
+    // `exit_requested` below). If that did not finish last time (crash, kill, timeout), the
+    // marker file is still present and the data is cleared now, before the first tab loads.
+    let mut startup_clear_waiting = false;
+    if profile_ctx.kind == ProfileKind::Normal && init_settings.clear_site_data_on_exit {
+        if profile::site_data_clear_pending(&profile_ctx.data_dir) {
+            let done_proxy = proxy.clone();
+            startup_clear_waiting = privacy::clear_browsing_data_then(
+                &chrome_webview,
+                ClearKinds::site_data(),
+                Box::new(move |_| {
+                    let _ = done_proxy.send_event(AppEvent::StartupClearDone);
+                }),
+            );
+            if startup_clear_waiting {
+                send_event_after(&proxy, SITE_DATA_CLEAR_TIMEOUT, AppEvent::StartupClearDone);
+            }
+        }
+        profile::set_site_data_clear_pending(&profile_ctx.data_dir, true);
     }
 
     let mut selftest_active = selftest_mode;
@@ -626,6 +1017,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .spawn(move || {
                 thread::sleep(Duration::from_secs(25));
                 let _ = st_proxy.send_event(AppEvent::SelfTestTimeout);
+                // Hard watchdog: if the event loop is hung (e.g. stuck during startup), the
+                // timeout event above is never processed. A finished self-test exits the
+                // process before this fires.
+                thread::sleep(Duration::from_secs(10));
+                eprintln!("FAIL: self-test hung (event loop unresponsive after 35s)");
+                std::process::exit(1);
             });
     }
 
@@ -659,22 +1056,44 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .filter(|arg| !arg.starts_with('-'))
         .collect();
 
+    // Sessions are saved for persistent profiles only (never private windows, self-tests or
+    // benchmarks) and restored lazily: tabs get `webview: None` until they are selected.
+    let session_enabled = profile_ctx.persists_session() && bench_runner.is_none();
+    let mut restored_session = false;
+    if session_enabled && init_settings.startup_mode == StartupMode::Continue {
+        if let Some(saved) = session::load(&profile_ctx.config_dir) {
+            for (idx, tab) in saved.tabs.iter().enumerate() {
+                let id = tabs.create_tab(&tab.url, idx == saved.active);
+                if !tab.title.is_empty() {
+                    tabs.update_title(id, tab.title.clone());
+                }
+            }
+            restored_session = !saved.tabs.is_empty();
+        }
+    }
+
     let initial_url = if let Some(runner) = &mut bench_runner {
         let (_, url, adblock_on) = runner.steps[0];
         adblocker.set_enabled(adblock_on);
         runner.step_started_at = Instant::now();
-        url.to_string()
+        Some(url.to_string())
     } else if let Some(first) = cli_urls.first() {
-        first.clone()
+        Some(first.clone())
+    } else if restored_session {
+        None
+    } else if init_settings.startup_mode == StartupMode::NewTab {
+        Some(String::from(pages::NEWTAB_URL))
     } else {
-        init_settings.homepage.clone()
+        Some(init_settings.homepage.clone())
     };
 
-    tabs.create_tab(&initial_url, true);
+    if let Some(initial_url) = &initial_url {
+        open_input_in_new_tab(&mut tabs, initial_url, init_settings.search_engine, true);
+    }
 
     if bench_runner.is_none() && cli_urls.len() > 1 {
         for url in &cli_urls[1..] {
-            tabs.create_tab(url, false);
+            open_input_in_new_tab(&mut tabs, url, init_settings.search_engine, false);
         }
         if std::env::var("EMBER_BENCH_MATERIALIZE_ALL").is_ok() {
             let active_id = tabs.active_tab_id();
@@ -709,7 +1128,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             proxy: &proxy,
             content_bounds: current_content_bounds,
         };
-        ensure_active_tab_webview(&mut tabs, &mut env)?;
+        if !startup_clear_waiting {
+            ensure_active_tab_webview(&mut tabs, &mut env)?;
+        }
     }
 
     sync_chrome_ui(
@@ -719,11 +1140,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         &storage,
         &adblocker,
         &settings,
-        &find_state,
+        &mut find_state,
         &downloads,
     );
 
     let mut overlay_controller = crate::popup::OverlayController::new();
+    let mut session_saver = SessionSaver::default();
+    let mut exit_requested = false;
+    let mut shutdown_started = false;
+    let mut last_private_spawn: Option<Instant> = None;
 
     let check_interval = tabs
         .suspend_timeout()
@@ -739,7 +1164,54 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if overlay_controller.is_expanded() {
             wait_slice = wait_slice.min(Duration::from_millis(50));
         }
+        if wallpaper_needs_focus {
+            // Keeps focus polling going while an animated wallpaper pauses on focus loss.
+            wait_slice = wait_slice.min(FOCUS_POLL_INTERVAL);
+            let now = Instant::now();
+            if !window_minimized && focus_poll.due(now) {
+                if let Some(fg) = ui::window_foreground_state(&window) {
+                    if fg != window_focused {
+                        window_focused = fg;
+                        signal_wallpaper_host(&chrome_webview, &tabs, window_focused, window_minimized);
+                    }
+                }
+            }
+        }
         *control_flow = ControlFlow::WaitUntil(Instant::now() + wait_slice);
+
+        if session_enabled && session_saver.poll(Instant::now()) && !tabs.summaries().is_empty() {
+            session_saver.save(&profile_ctx.config_dir, &snapshot_session(&tabs));
+        }
+
+        if exit_requested && !shutdown_started {
+            shutdown_started = true;
+            if session_enabled && !tabs.summaries().is_empty() {
+                session_saver.save(&profile_ctx.config_dir, &snapshot_session(&tabs));
+            }
+            let mut waiting_for_clear = false;
+            if profile_ctx.kind == ProfileKind::Normal && settings.get().clear_site_data_on_exit {
+                window.set_visible(false);
+                let done_proxy = proxy.clone();
+                waiting_for_clear = privacy::clear_browsing_data_then(
+                    &chrome_webview,
+                    ClearKinds::site_data(),
+                    Box::new(move |cleared| {
+                        let _ = done_proxy.send_event(AppEvent::ShutdownReady { cleared });
+                    }),
+                );
+                if waiting_for_clear {
+                    send_event_after(
+                        &proxy,
+                        SITE_DATA_CLEAR_TIMEOUT,
+                        AppEvent::ShutdownReady { cleared: false },
+                    );
+                }
+            }
+            if !waiting_for_clear {
+                *control_flow = ControlFlow::Exit;
+                return;
+            }
+        }
 
         if overlay_controller.is_expanded()
             && overlay_controller.check_watchdog(Instant::now(), &chrome_webview, &window)
@@ -806,7 +1278,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         &storage,
                         &adblocker,
                         &settings,
-                        &find_state,
+                        &mut find_state,
                         &downloads,
                     );
                 }
@@ -821,7 +1293,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 &storage,
                 &adblocker,
                 &settings,
-                &find_state,
+                &mut find_state,
                 &downloads,
             );
         }
@@ -832,7 +1304,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 event: WindowEvent::CloseRequested,
                 ..
             } if window_id == window.id() => {
-                *control_flow = ControlFlow::Exit;
+                exit_requested = true;
             }
             Event::WindowEvent {
                 window_id,
@@ -843,10 +1315,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             Event::WindowEvent {
                 window_id,
-                event: WindowEvent::Focused(false),
+                event: WindowEvent::Focused(focused),
                 ..
             } if window_id == window.id() => {
-                if overlay_controller.is_expanded() && !ui::is_window_foreground(&window) {
+                // Focus moving into a child WebView (page or toolbar) also arrives as
+                // `Focused(false)`; the window is still in use while it is the foreground window.
+                window_focused = effective_focus(focused, ui::window_foreground_state(&window));
+                signal_wallpaper_host(&chrome_webview, &tabs, window_focused, window_minimized);
+                if !focused
+                    && overlay_controller.is_expanded()
+                    && !ui::is_window_foreground(&window)
+                {
                     collapse_overlay_from_host(&mut overlay_controller, "window_blur", &chrome_webview, &window);
                 }
             }
@@ -856,6 +1335,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 ..
             } if window_id == window.id() => {
                 collapse_overlay_from_host(&mut overlay_controller, "window_resize", &chrome_webview, &window);
+                if window.is_minimized() != window_minimized {
+                    window_minimized = !window_minimized;
+                }
+                if !window_minimized {
+                    store_window_logical_height(&window);
+                }
+                signal_wallpaper_host(&chrome_webview, &tabs, window_focused, window_minimized);
                 let (chrome_bounds, content_bounds) =
                     ui::compute_layout_bounds(physical_size, window.scale_factor());
                 current_content_bounds = content_bounds;
@@ -869,7 +1355,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     &storage,
                     &adblocker,
                     &settings,
-                    &find_state,
+                    &mut find_state,
                     &downloads,
                 );
             }
@@ -896,7 +1382,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     &storage,
                     &adblocker,
                     &settings,
-                    &find_state,
+                    &mut find_state,
                     &downloads,
                 );
             }
@@ -905,7 +1391,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 ..
             } => {
                 ui::apply_window_chrome_style(&window);
-                let theme_pref = settings.get().theme;
+                let theme_pref = effective_theme_pref(settings.get().theme);
                 ui::apply_webview_theme(&chrome_webview, theme_pref);
                 let content_bg = ui::theme_background_rgba(theme_pref, &window);
                 tabs.for_each_webview(|wv| {
@@ -918,7 +1404,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     &storage,
                     &adblocker,
                     &settings,
-                    &find_state,
+                    &mut find_state,
                     &downloads,
                 );
             }
@@ -932,7 +1418,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         &storage,
                         &adblocker,
                         &settings,
-                        &find_state,
+                        &mut find_state,
                         &downloads,
                     );
                 }
@@ -947,12 +1433,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
                             UiCommand::UiReady => {
                                 ui_ready_received = true;
+                                signal_wallpaper_host(
+                                    &chrome_webview,
+                                    &tabs,
+                                    window_focused,
+                                    window_minimized,
+                                );
                                 if selftest_mode {
                                     selftest_active = true;
                                     selftest_saw_popup_open = false;
@@ -1068,7 +1560,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             }
                             UiCommand::NewTab => {
                                 collapse_overlay_from_host(&mut overlay_controller, "new_tab", &chrome_webview, &window);
-                                tabs.create_tab(&settings.get().homepage, true);
+                                let s = settings.get();
+                                open_input_in_new_tab(&mut tabs, &s.homepage, s.search_engine, true);
                                 let mut env = WebViewEnv {
                                     window: &window,
                                     web_context: &mut web_context,
@@ -1088,7 +1581,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                                 if selftest_active {
@@ -1096,22 +1589,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                 }
                             }
                             UiCommand::NewWindow => {
-                                if let Ok(exe) = std::env::current_exe() {
-                                    let _ = std::process::Command::new(exe).spawn();
-                                }
-                            }
-                            UiCommand::OpenNewTab(target_url) => {
-                                collapse_overlay_from_host(&mut overlay_controller, "open_new_tab", &chrome_webview, &window);
-                                let normalized = ui::normalize_omnibox_input(
-                                    &target_url,
-                                    settings.get().search_engine,
+                                // Each profile runs in exactly one process (per-profile lock), so a
+                                // second window of the same profile opens as a new tab instead.
+                                // Other profiles and private windows get their own process.
+                                eprintln!(
+                                    "[ember] multiple windows are not supported yet; opening a new tab instead"
                                 );
-                                if let Some(canonical) = pages::is_singleton_internal_url(&normalized)
-                                {
-                                    tabs.open_or_focus_internal_page(canonical);
-                                } else {
-                                    tabs.create_tab(&normalized, true);
-                                }
+                                collapse_overlay_from_host(&mut overlay_controller, "new_window", &chrome_webview, &window);
+                                let s = settings.get();
+                                open_input_in_new_tab(&mut tabs, &s.homepage, s.search_engine, true);
                                 let mut env = WebViewEnv {
                                     window: &window,
                                     web_context: &mut web_context,
@@ -1131,7 +1617,46 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
+                                    &downloads,
+                                );
+                            }
+                            UiCommand::NewPrivateWindow => {
+                                collapse_overlay_from_host(&mut overlay_controller, "new_private_window", &chrome_webview, &window);
+                                open_private_window(&profile_ctx, &mut last_private_spawn);
+                            }
+                            UiCommand::OpenProfile(name) => {
+                                collapse_overlay_from_host(&mut overlay_controller, "open_profile", &chrome_webview, &window);
+                                open_profile_window(&profile_ctx, &name);
+                            }
+                            UiCommand::OpenNewTab(target_url) => {
+                                collapse_overlay_from_host(&mut overlay_controller, "open_new_tab", &chrome_webview, &window);
+                                open_input_in_new_tab(
+                                    &mut tabs,
+                                    &target_url,
+                                    settings.get().search_engine,
+                                    true,
+                                );
+                                let mut env = WebViewEnv {
+                                    window: &window,
+                                    web_context: &mut web_context,
+                                    storage: &storage,
+                                    adblocker: &adblocker,
+                                    permissions: &permissions,
+                                    settings: &settings,
+                                    downloads: &downloads,
+                                    proxy: &proxy,
+                                    content_bounds: current_content_bounds,
+                                };
+                                let _ = ensure_active_tab_webview(&mut tabs, &mut env);
+                                sync_chrome_ui(
+                                    &chrome_webview,
+                                    &window,
+                                    &tabs,
+                                    &storage,
+                                    &adblocker,
+                                    &settings,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -1175,10 +1700,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                 );
                             }
                             UiCommand::OmniboxFocus => {
+                                // Do NOT call `chrome_webview.focus()` here: this IPC is sent from
+                                // the omnibox `focus` event, and WebView2's MoveFocus on an
+                                // already-focused controller bounces focus (blur -> focus), which
+                                // re-fires this IPC and closes any open overlay via the blur handlers.
                                 overlay_controller.on_omnibox_focus();
-                                if selftest_active {
-                                    let _ = chrome_webview.focus();
-                                }
                             }
                             UiCommand::OmniboxBlur => {
                                 overlay_controller.on_omnibox_blur(Instant::now());
@@ -1293,7 +1819,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -1325,7 +1851,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                     if selftest_active {
@@ -1360,7 +1886,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                     if selftest_active {
@@ -1395,7 +1921,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -1407,9 +1933,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &chrome_webview,
                                     &window,
                                 );
-                                if tabs.close_tab(tab_id) == CloseTabOutcome::LastTabClosed {
-                                    *control_flow = ControlFlow::Exit;
-                                } else {
+                                let outcome = tabs.close_tab(tab_id);
+                                if outcome == CloseTabOutcome::LastTabClosed {
+                                    exit_requested = true;
+                                } else if outcome == CloseTabOutcome::Closed {
                                     let mut env = WebViewEnv {
                                         window: &window,
                                         web_context: &mut web_context,
@@ -1429,7 +1956,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -1461,7 +1988,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -1478,7 +2005,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -1492,7 +2019,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -1524,7 +2051,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -1543,13 +2070,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         || trimmed.starts_with("http://")
                                         || trimmed.starts_with("https://")
                                         || trimmed.starts_with("localhost"));
-                                if is_direct_url {
-                                    let normalized = crate::ui::normalize_omnibox_input(
-                                        trimmed,
-                                        settings.get().search_engine,
-                                    );
-                                    storage.mark_url_typed_async(&normalized);
-                                }
                                 let mut env = WebViewEnv {
                                     window: &window,
                                     web_context: &mut web_context,
@@ -1570,13 +2090,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     && tabs
                                         .active_tab()
                                         .is_some_and(|t| t.url == normalized_nav);
-                                if !same_selftest_internal {
-                                    navigate_active_tab(
+                                if !same_selftest_internal
+                                    && navigate_active_tab(
                                         &mut tabs,
                                         &mut env,
                                         &mut find_state,
                                         &raw_input,
-                                    );
+                                    )
+                                    && is_direct_url
+                                    && !pages::is_internal_url(&normalized_nav)
+                                {
+                                    // Marked as typed (with the final, post-redirect URL) once
+                                    // the load finishes; see `AppEvent::TabPageLoad`.
+                                    let active_id = tabs.active_tab_id();
+                                    tabs.set_pending_typed_url(active_id, Some(normalized_nav));
                                 }
                                 sync_chrome_ui(
                                     &chrome_webview,
@@ -1585,7 +2112,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                                 if selftest_active {
@@ -1634,7 +2161,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -1665,7 +2192,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -1679,7 +2206,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -1693,7 +2220,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -1706,7 +2233,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -1719,7 +2246,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -1771,7 +2298,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -1786,12 +2313,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
                             UiCommand::ToggleAdblock => {
-                                adblocker.toggle();
+                                let new_state = adblocker.toggle();
+                                settings.update(|s| s.adblock_enabled = new_state);
                                 reload_active_tab(&mut tabs, &storage, &settings, &adblocker);
                                 sync_chrome_ui(
                                     &chrome_webview,
@@ -1800,7 +2328,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -1816,7 +2344,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -1839,12 +2367,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
                             UiCommand::WindowClose => {
-                                *control_flow = ControlFlow::Exit;
+                                exit_requested = true;
                             }
                             UiCommand::WindowSnap(zone) => {
                                 ui::snap_window_to_zone(&window, zone);
@@ -1855,15 +2383,31 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
                         }
                     }
                 }
-                AppEvent::PageIpc { tab_id, payload } => {
-                    if let Some(page_event) = ui::parse_page_ipc_event(&payload) {
+                AppEvent::PageIpc {
+                    tab_id,
+                    payload,
+                    source_uri,
+                } => {
+                    let sender_url = tabs.get_tab(tab_id).map(|t| t.url.clone());
+                    let parsed = ui::parse_page_ipc_event_checked(
+                        &payload,
+                        ui::internal_ipc_token(),
+                        sender_url.as_deref(),
+                        &source_uri,
+                    )
+                    .filter(|event| {
+                        // Shortcuts / tab control / navigation only from the focused tab.
+                        !ui::page_event_requires_active_sender(event)
+                            || tab_id == tabs.active_tab_id()
+                    });
+                    if let Some(page_event) = parsed {
                         if overlay_controller.is_expanded()
                             && matches!(
                                 page_event,
@@ -1888,7 +2432,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         }
                         match page_event {
                             PageIpcEvent::FirstPaint => {
-                                tabs.reveal_tab(tab_id);
+                                tabs.reveal_tab(tab_id, !overlay_controller.is_omnibox_focused());
                             }
                             PageIpcEvent::Favicon(fav_url) => {
                                 if tabs.update_favicon(tab_id, Some(fav_url)) {
@@ -1899,13 +2443,23 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
                             }
                             PageIpcEvent::Scroll(x, y) => {
                                 tabs.update_scroll_position(tab_id, x, y);
+                            }
+                            // Main-frame only: iframe cosmetic messages arrive on the per-frame
+                            // channel in `adblock::platform` and are applied to that frame.
+                            PageIpcEvent::CosmeticInit(page_url)
+                                if !adblock::cosmetic_message_matches_source(
+                                    &page_url,
+                                    &source_uri,
+                                ) => {}
+                            PageIpcEvent::CosmeticTokens { url, .. }
+                                if !adblock::cosmetic_message_matches_source(&url, &source_uri) => {
                             }
                             PageIpcEvent::CosmeticInit(page_url) => {
                                 let resources = adblocker.cosmetic_resources_for_url(&page_url);
@@ -1973,13 +2527,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
                             }
                             PageIpcEvent::ContextOpenNewTab(target_url) => {
-                                if !adblocker.should_block(&target_url) {
+                                // Page-forgeable message: same popup rules as `window.open`.
+                                let allowed = ui::is_safe_web_popup_target(&target_url)
+                                    && tabs.try_consume_popup(tab_id, Instant::now());
+                                if !allowed {
+                                    eprintln!(
+                                        "[ember][popup-blocker] blocked context-menu new tab from tab {tab_id}"
+                                    );
+                                } else if !adblocker.should_block(&target_url) {
                                     tabs.create_tab(&target_url, true);
                                     let mut env = WebViewEnv {
                                         window: &window,
@@ -2000,12 +2561,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
                             }
                             PageIpcEvent::ContextCopyLink(href) => {
+                                // Only reached for the active tab (see the sender filter above).
                                 context_menu::copy_text_to_clipboard(&href);
                             }
                             PageIpcEvent::ContextInspect => {
@@ -2017,6 +2579,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                 }
                             }
                             PageIpcEvent::InternalNavigate(raw_target) => {
+                                let Some(safe_target) = ui::resolve_internal_navigation(
+                                    &raw_target,
+                                    settings.get().search_engine,
+                                ) else {
+                                    return;
+                                };
                                 let mut env = WebViewEnv {
                                     window: &window,
                                     web_context: &mut web_context,
@@ -2032,7 +2600,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &mut tabs,
                                     &mut env,
                                     &mut find_state,
-                                    &raw_target,
+                                    &safe_target,
                                 );
                                 sync_chrome_ui(
                                     &chrome_webview,
@@ -2041,21 +2609,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
                             PageIpcEvent::HistoryClear => {
                                 storage.clear_history();
-                                reload_active_tab(&mut tabs, &storage, &settings, &adblocker);
+                                reload_tab(&mut tabs, tab_id, &storage, &settings, &adblocker);
                             }
                             PageIpcEvent::HistoryDelete(del_url) => {
                                 storage.delete_history_url(&del_url);
-                                reload_active_tab(&mut tabs, &storage, &settings, &adblocker);
+                                reload_tab(&mut tabs, tab_id, &storage, &settings, &adblocker);
                             }
                             PageIpcEvent::BookmarkRemove(rem_url) => {
                                 storage.remove_bookmark(&rem_url);
-                                reload_active_tab(&mut tabs, &storage, &settings, &adblocker);
+                                reload_tab(&mut tabs, tab_id, &storage, &settings, &adblocker);
                                 sync_chrome_ui(
                                     &chrome_webview,
                                     &window,
@@ -2063,12 +2631,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
+                            PageIpcEvent::ShortcutNewPrivateWindow => {
+                                open_private_window(&profile_ctx, &mut last_private_spawn);
+                            }
                             PageIpcEvent::ShortcutNewTab => {
-                                tabs.create_tab(&settings.get().homepage, true);
+                                let s = settings.get();
+                                open_input_in_new_tab(&mut tabs, &s.homepage, s.search_engine, true);
                                 let mut env = WebViewEnv {
                                     window: &window,
                                     web_context: &mut web_context,
@@ -2088,15 +2660,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
                             PageIpcEvent::ShortcutCloseTab => {
-                                let active_id = tabs.active_tab_id();
-                                if tabs.close_tab(active_id) == CloseTabOutcome::LastTabClosed {
-                                    *control_flow = ControlFlow::Exit;
-                                } else {
+                                let outcome = tabs.close_tab(tab_id);
+                                if outcome == CloseTabOutcome::LastTabClosed {
+                                    exit_requested = true;
+                                } else if outcome == CloseTabOutcome::Closed {
                                     let mut env = WebViewEnv {
                                         window: &window,
                                         web_context: &mut web_context,
@@ -2116,7 +2688,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -2142,7 +2714,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -2168,7 +2740,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -2194,7 +2766,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -2220,7 +2792,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -2234,7 +2806,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -2269,7 +2841,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
@@ -2290,7 +2862,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -2303,7 +2875,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -2316,11 +2888,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
+                            PageIpcEvent::UserActivation => {
+                                tabs.note_user_activation(tab_id, Instant::now());
+                            }
                             PageIpcEvent::PointerDown => {
+                                tabs.note_user_activation(tab_id, Instant::now());
                                 collapse_overlay_from_host(
                                     &mut overlay_controller,
                                     "page_pointer_down",
@@ -2329,9 +2905,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                 );
                             }
                             PageIpcEvent::SpaNav(spa_url) => {
+                                let old_url = tabs.get_tab(tab_id).map(|t| t.url.clone());
                                 let changed = tabs.update_page_load(tab_id, spa_url.clone(), false);
                                 if let Some(tab) = tabs.get_tab(tab_id) {
-                                    storage.record_visit_async(&tab.url, &tab.title);
+                                    // Only real URL changes (not replaceState / hash-only
+                                    // updates of the same document URL) create a visit.
+                                    if old_url.as_deref().is_some_and(|old| {
+                                        crate::tabs::should_record_spa_visit(old, &tab.url)
+                                    }) {
+                                        storage.record_visit_async(&tab.url, &tab.title);
+                                    }
                                 }
                                 if changed {
                                     sync_chrome_ui(
@@ -2341,22 +2924,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         &storage,
                                         &adblocker,
                                         &settings,
-                                        &find_state,
+                                        &mut find_state,
                                         &downloads,
                                     );
                                 }
                             }
                             PageIpcEvent::SettingsSet { key, value } => {
                                 let mut theme_to_apply = None;
-                                let mut suspend_to_apply = None;
+                                let mut suspend_changed = false;
                                 let mut reload_needed = false;
+                                let mut autofill_changed = false;
+                                let mut clear_on_exit_changed = None;
 
-                                settings.update(|s| match key.as_str() {
+                                let updated = settings.update(|s| match key.as_str() {
                                     "search_engine" => {
                                         s.search_engine = SearchEngine::parse(&value);
                                     }
                                     "homepage" => {
-                                        s.homepage = value.clone();
+                                        s.homepage = ui::normalize_homepage(&value, s.search_engine);
                                     }
                                     "theme" => {
                                         let theme = ThemePreference::parse(&value);
@@ -2365,9 +2950,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     }
                                     "tab_suspend_minutes" => {
                                         if let Ok(mins) = value.parse::<u64>() {
-                                            s.tab_suspend_minutes = mins;
-                                            suspend_to_apply =
-                                                Some(Duration::from_secs(mins.saturating_mul(60)));
+                                            // Same clamp as the TOML parser; 0 means "Never".
+                                            s.tab_suspend_minutes =
+                                                crate::settings::clamp_suspend_minutes(mins);
+                                            suspend_changed = true;
                                         }
                                     }
                                     "adblock_enabled" => {
@@ -2413,27 +2999,46 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     "tab_animations_enabled" => {
                                         s.tab_animations_enabled = value == "true";
                                     }
+                                    "startup_mode" => {
+                                        s.startup_mode = StartupMode::parse(&value);
+                                    }
+                                    "offer_save_passwords" => {
+                                        s.offer_save_passwords = value == "true";
+                                        autofill_changed = true;
+                                    }
+                                    "autofill_enabled" => {
+                                        s.autofill_enabled = value == "true";
+                                        autofill_changed = true;
+                                    }
+                                    "clear_site_data_on_exit" => {
+                                        s.clear_site_data_on_exit = value == "true";
+                                        clear_on_exit_changed = Some(s.clear_site_data_on_exit);
+                                    }
                                     _ => {}
                                 });
 
+                                if autofill_changed {
+                                    tabs.for_each_webview(|wv| apply_autofill_to_webview(wv, &updated));
+                                }
+                                if let Some(enabled) = clear_on_exit_changed {
+                                    if profile_ctx.kind == ProfileKind::Normal {
+                                        profile::set_site_data_clear_pending(
+                                            &profile_ctx.data_dir,
+                                            enabled,
+                                        );
+                                    }
+                                }
+
                                 if let Some(theme) = theme_to_apply {
-                                    ui::apply_theme_preference(&window, theme);
-                                    ui::apply_webview_theme(&chrome_webview, theme);
-                                    let content_bg = ui::theme_background_rgba(theme, &window);
-                                    tabs.for_each_webview(|wv| {
-                                        ui::apply_webview_theme(wv, theme);
-                                        let _ = wv.set_background_color(content_bg);
-                                    });
+                                    applied_theme_pref = effective_theme_pref(theme);
+                                    apply_light_dark(&window, &chrome_webview, &tabs, applied_theme_pref);
                                 }
-                                if let Some(suspend) = suspend_to_apply {
-                                    tabs.set_suspend_timeout(suspend);
+                                if suspend_changed {
+                                    // `tab_suspend_timeout()` maps 0 ("Never") to 365 days.
+                                    tabs.set_suspend_timeout(updated.tab_suspend_timeout());
                                 }
-                                if reload_needed
-                                    && tabs
-                                        .active_tab()
-                                        .is_some_and(|t| t.url == pages::SETTINGS_URL)
-                                {
-                                    reload_active_tab(&mut tabs, &storage, &settings, &adblocker);
+                                if reload_needed {
+                                    reload_tab(&mut tabs, tab_id, &storage, &settings, &adblocker);
                                 }
                                 sync_chrome_ui(
                                     &chrome_webview,
@@ -2442,9 +3047,129 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
+                            }
+                            PageIpcEvent::ThemePreview(payload) => {
+                                crate::theme::set_current(crate::theme::parse_payload(&payload));
+                                apply_custom_theme_everywhere(&chrome_webview, &tabs, !settings.get().tab_animations_enabled);
+                                wallpaper_needs_focus = crate::theme::current().animates_focus_only();
+                                signal_wallpaper_host(&chrome_webview, &tabs, window_focused, window_minimized);
+                                let pref = effective_theme_pref(settings.get().theme);
+                                if pref != applied_theme_pref {
+                                    applied_theme_pref = pref;
+                                    apply_light_dark(&window, &chrome_webview, &tabs, pref);
+                                    sync_chrome_ui(
+                                        &chrome_webview,
+                                        &window,
+                                        &tabs,
+                                        &storage,
+                                        &adblocker,
+                                        &settings,
+                                        &mut find_state,
+                                        &downloads,
+                                    );
+                                }
+                            }
+                            PageIpcEvent::ThemeSave(payload) => {
+                                let theme = crate::theme::parse_payload(&payload);
+                                if let Err(err) = crate::theme::save(theme) {
+                                    eprintln!("[ember][theme] failed to save theme: {err}");
+                                }
+                                apply_custom_theme_everywhere(&chrome_webview, &tabs, !settings.get().tab_animations_enabled);
+                                wallpaper_needs_focus = crate::theme::current().animates_focus_only();
+                                signal_wallpaper_host(&chrome_webview, &tabs, window_focused, window_minimized);
+                                let pref = effective_theme_pref(settings.get().theme);
+                                if pref != applied_theme_pref {
+                                    applied_theme_pref = pref;
+                                    apply_light_dark(&window, &chrome_webview, &tabs, pref);
+                                    sync_chrome_ui(
+                                        &chrome_webview,
+                                        &window,
+                                        &tabs,
+                                        &storage,
+                                        &adblocker,
+                                        &settings,
+                                        &mut find_state,
+                                        &downloads,
+                                    );
+                                }
+                            }
+                            PageIpcEvent::NewtabSave(payload) => {
+                                // The page already shows the change; just persist it.
+                                let config = crate::newtab::parse_payload(&payload);
+                                if let Err(err) = crate::newtab::save(config) {
+                                    eprintln!("[ember][newtab] failed to save new tab config: {err}");
+                                }
+                                // Other open New Tab pages are re-rendered with the new layout.
+                                let mut stale = Vec::new();
+                                tabs.for_each_tab_with_webview(|t, _| {
+                                    if t.id != tab_id
+                                        && pages::canonical_internal_url(&t.url) == Some(pages::NEWTAB_URL)
+                                    {
+                                        stale.push(t.id);
+                                    }
+                                });
+                                for id in stale {
+                                    reload_tab(&mut tabs, id, &storage, &settings, &adblocker);
+                                }
+                            }
+                            PageIpcEvent::ThemeRevert => {
+                                crate::theme::reload_saved();
+                                apply_custom_theme_everywhere(&chrome_webview, &tabs, !settings.get().tab_animations_enabled);
+                                wallpaper_needs_focus = crate::theme::current().animates_focus_only();
+                                signal_wallpaper_host(&chrome_webview, &tabs, window_focused, window_minimized);
+                                let pref = effective_theme_pref(settings.get().theme);
+                                if pref != applied_theme_pref {
+                                    applied_theme_pref = pref;
+                                    apply_light_dark(&window, &chrome_webview, &tabs, pref);
+                                    sync_chrome_ui(
+                                        &chrome_webview,
+                                        &window,
+                                        &tabs,
+                                        &storage,
+                                        &adblocker,
+                                        &settings,
+                                        &mut find_state,
+                                        &downloads,
+                                    );
+                                }
+                            }
+                            PageIpcEvent::WallpaperBegin { ext, size } => {
+                                let r = crate::theme::wallpaper_upload_begin(&ext, size)
+                                    .map(|()| String::new());
+                                reply_wallpaper_upload(&tabs, tab_id, "begin", r);
+                            }
+                            PageIpcEvent::WallpaperChunk { seq, data } => {
+                                let r = crate::theme::wallpaper_upload_chunk(seq, &data)
+                                    .map(|n| n.to_string());
+                                reply_wallpaper_upload(&tabs, tab_id, "chunk", r);
+                            }
+                            PageIpcEvent::WallpaperEnd => {
+                                let r = crate::theme::wallpaper_upload_finish().map(str::to_owned);
+                                reply_wallpaper_upload(&tabs, tab_id, "end", r);
+                            }
+                            PageIpcEvent::WallpaperClear => {
+                                crate::theme::wallpaper_clear();
+                                apply_custom_theme_everywhere(&chrome_webview, &tabs, !settings.get().tab_animations_enabled);
+                                wallpaper_needs_focus = crate::theme::current().animates_focus_only();
+                                signal_wallpaper_host(&chrome_webview, &tabs, window_focused, window_minimized);
+                                let pref = effective_theme_pref(settings.get().theme);
+                                if pref != applied_theme_pref {
+                                    applied_theme_pref = pref;
+                                    apply_light_dark(&window, &chrome_webview, &tabs, pref);
+                                    sync_chrome_ui(
+                                        &chrome_webview,
+                                        &window,
+                                        &tabs,
+                                        &storage,
+                                        &adblocker,
+                                        &settings,
+                                        &mut find_state,
+                                        &downloads,
+                                    );
+                                }
                             }
                             PageIpcEvent::SettingsAction { name, arg } => {
                                 match name.as_str() {
@@ -2463,45 +3188,34 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                                     .send_event(AppEvent::RefreshSettingsPage);
                                             });
                                         if tabs
-                                            .active_tab()
+                                            .get_tab(tab_id)
                                             .is_some_and(|t| t.url == pages::SETTINGS_URL)
                                         {
-                                            reload_active_tab(
-                                                &mut tabs, &storage, &settings, &adblocker,
-                                            );
+                                            reload_tab(&mut tabs, tab_id, &storage, &settings, &adblocker);
                                         }
                                     }
                                     "clear_data" => {
-                                        let clear_history = arg.contains("history");
-                                        let clear_cookies = arg.contains("cookies");
-                                        let clear_cache = arg.contains("cache");
+                                        let clear_history =
+                                            arg.split(',').any(|t| t.trim() == "history");
+                                        let kinds = ClearKinds::from_action_arg(&arg);
                                         if clear_history {
                                             storage.clear_history();
                                         }
-                                        if clear_cookies || clear_cache {
-                                            if let Some(active) = tabs.active_tab() {
-                                                if let Some(wv) = &active.webview {
-                                                    privacy::clear_browsing_data(
-                                                        wv,
-                                                        clear_cookies,
-                                                        clear_cache,
-                                                    );
-                                                }
-                                            } else {
-                                                privacy::clear_browsing_data(
-                                                    &chrome_webview,
-                                                    clear_cookies,
-                                                    clear_cache,
-                                                );
-                                            }
+                                        if !kinds.is_empty() {
+                                            // All webviews share one WebView2 profile per Ember
+                                            // profile, so any live webview can clear it.
+                                            let active_wv =
+                                                tabs.active_tab().and_then(|t| t.webview.as_ref());
+                                            privacy::clear_browsing_data(
+                                                active_wv.unwrap_or(&chrome_webview),
+                                                kinds,
+                                            );
                                         }
                                         if tabs
-                                            .active_tab()
+                                            .get_tab(tab_id)
                                             .is_some_and(|t| t.url == pages::SETTINGS_URL)
                                         {
-                                            reload_active_tab(
-                                                &mut tabs, &storage, &settings, &adblocker,
-                                            );
+                                            reload_tab(&mut tabs, tab_id, &storage, &settings, &adblocker);
                                         }
                                     }
                                     "allowlist_add" => {
@@ -2509,12 +3223,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         if !host.is_empty() {
                                             adblocker.set_site_allowlisted(host, true);
                                             if tabs
-                                                .active_tab()
-                                                .is_some_and(|t| t.url == pages::SETTINGS_URL)
-                                            {
-                                                reload_active_tab(
-                                                    &mut tabs, &storage, &settings, &adblocker,
-                                                );
+                                            .get_tab(tab_id)
+                                            .is_some_and(|t| t.url == pages::SETTINGS_URL)
+                                        {
+                                            reload_tab(&mut tabs, tab_id, &storage, &settings, &adblocker);
                                             }
                                         }
                                     }
@@ -2523,16 +3235,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         if !host.is_empty() {
                                             adblocker.set_site_allowlisted(host, false);
                                             if tabs
-                                                .active_tab()
-                                                .is_some_and(|t| t.url == pages::SETTINGS_URL)
-                                            {
-                                                reload_active_tab(
-                                                    &mut tabs, &storage, &settings, &adblocker,
-                                                );
+                                            .get_tab(tab_id)
+                                            .is_some_and(|t| t.url == pages::SETTINGS_URL)
+                                        {
+                                            reload_tab(&mut tabs, tab_id, &storage, &settings, &adblocker);
                                             }
                                         }
                                     }
                                     "open" => {
+                                        let Some(safe_target) = ui::resolve_internal_navigation(
+                                            &arg,
+                                            settings.get().search_engine,
+                                        ) else {
+                                            return;
+                                        };
                                         let mut env = WebViewEnv {
                                             window: &window,
                                             web_context: &mut web_context,
@@ -2548,8 +3264,44 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                             &mut tabs,
                                             &mut env,
                                             &mut find_state,
-                                            &arg,
+                                            &safe_target,
                                         );
+                                    }
+                                    "profile_create" | "profile_delete" => {
+                                        if let (ProfileKind::Normal, Some(roots)) =
+                                            (profile_ctx.kind, &profile_ctx.roots)
+                                        {
+                                            let result = if name == "profile_create" {
+                                                roots.create(&arg).map(|n| {
+                                                    format!("Created profile \"{n}\". Use Open to start it in its own window.")
+                                                })
+                                            } else {
+                                                roots
+                                                    .delete(&arg, &profile_ctx.name)
+                                                    .map(|n| format!("Deleted profile \"{n}\"."))
+                                            };
+                                            profile::set_flash(result.unwrap_or_else(|e| e));
+                                            let _ = chrome_webview
+                                                .evaluate_script(&profile_ctx.chrome_refresh_script());
+                                        }
+                                        if tabs
+                                            .get_tab(tab_id)
+                                            .is_some_and(|t| t.url == pages::SETTINGS_URL)
+                                        {
+                                            reload_tab(&mut tabs, tab_id, &storage, &settings, &adblocker);
+                                        }
+                                    }
+                                    "profile_open" => {
+                                        open_profile_window(&profile_ctx, &arg);
+                                        if tabs
+                                            .get_tab(tab_id)
+                                            .is_some_and(|t| t.url == pages::SETTINGS_URL)
+                                        {
+                                            reload_tab(&mut tabs, tab_id, &storage, &settings, &adblocker);
+                                        }
+                                    }
+                                    "new_private_window" => {
+                                        open_private_window(&profile_ctx, &mut last_private_spawn);
                                     }
                                     "run_selftest" => {
                                         selftest_active = true;
@@ -2577,7 +3329,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -2602,7 +3354,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     &storage,
                                     &adblocker,
                                     &settings,
-                                    &find_state,
+                                    &mut find_state,
                                     &downloads,
                                 );
                             }
@@ -2611,7 +3363,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
                 AppEvent::TabTitleChanged { tab_id, title } => {
                     if let Some(tab) = tabs.get_tab(tab_id) {
-                        storage.update_visit_title_async(&tab.url, &title);
+                        if !tab.showing_blocked_notice {
+                            storage.update_visit_title_async(&tab.url, &title);
+                        }
                     }
                     if tabs.update_title(tab_id, title) {
                         sync_chrome_ui(
@@ -2621,7 +3375,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             &storage,
                             &adblocker,
                             &settings,
-                            &find_state,
+                            &mut find_state,
                             &downloads,
                         );
                     }
@@ -2641,9 +3395,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                     let changed = tabs.update_page_load(tab_id, url, is_loading);
                     if !is_loading {
-                        tabs.reveal_tab(tab_id);
-                        if let Some(tab) = tabs.get_tab(tab_id) {
+                        tabs.reveal_tab(tab_id, !overlay_controller.is_omnibox_focused());
+                        let typed_final_url = tabs.take_typed_url_on_load_finished(tab_id);
+                        if let Some(tab) = tabs.get_tab(tab_id).filter(|t| !t.showing_blocked_notice) {
                             storage.record_visit_async(&tab.url, &tab.title);
+                            // Mark the *final* (post-redirect) URL as typed, after its visit row
+                            // exists, exactly once per omnibox navigation.
+                            if let Some(typed) = &typed_final_url {
+                                storage.mark_url_typed_async(typed);
+                            }
                             let factor = resolve_zoom_for_url(&storage, &tab.url);
                             if let Some(webview) = &tab.webview {
                                 let _ = webview.zoom(factor);
@@ -2688,7 +3448,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             &storage,
                             &adblocker,
                             &settings,
-                            &find_state,
+                            &mut find_state,
                             &downloads,
                         );
                     }
@@ -2702,8 +3462,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         let _ = chrome_webview.evaluate_script(&script);
                     }
                 }
-                AppEvent::OpenInNewTab(url) => {
-                    if !adblocker.should_block(&url) {
+                AppEvent::OpenInNewTab { tab_id, url } => {
+                    // Popup blocker: require a recent, unused user activation in the source tab.
+                    let allowed = ui::is_safe_web_popup_target(&url)
+                        && tabs.try_consume_popup(tab_id, Instant::now());
+                    if !allowed {
+                        eprintln!("[ember][popup-blocker] blocked new window from tab {tab_id}");
+                    } else if !adblocker.should_block(&url) {
                         tabs.create_tab(&url, true);
                         let mut env = WebViewEnv {
                             window: &window,
@@ -2724,7 +3489,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             &storage,
                             &adblocker,
                             &settings,
-                            &find_state,
+                            &mut find_state,
                             &downloads,
                         );
                     }
@@ -2751,7 +3516,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             &storage,
                             &adblocker,
                             &settings,
-                            &find_state,
+                            &mut find_state,
                             &downloads,
                         );
                     } else if let Some(tab) = tabs.get_tab_mut(tab_id) {
@@ -2780,13 +3545,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             &storage,
                             &adblocker,
                             &settings,
-                            &find_state,
+                            &mut find_state,
                             &downloads,
                         );
                     }
                 }
                 AppEvent::TabRevealTimeout { tab_id } => {
-                    tabs.reveal_tab(tab_id);
+                    tabs.reveal_tab(tab_id, !overlay_controller.is_omnibox_focused());
                 }
                 AppEvent::OmniboxSuggestions {
                     query_id,
@@ -2866,6 +3631,39 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
+                AppEvent::StartupClearDone => {
+                    if startup_clear_waiting {
+                        startup_clear_waiting = false;
+                        let mut env = WebViewEnv {
+                            window: &window,
+                            web_context: &mut web_context,
+                            storage: &storage,
+                            adblocker: &adblocker,
+                            permissions: &permissions,
+                            settings: &settings,
+                            downloads: &downloads,
+                            proxy: &proxy,
+                            content_bounds: current_content_bounds,
+                        };
+                        let _ = ensure_active_tab_webview(&mut tabs, &mut env);
+                        sync_chrome_ui(
+                            &chrome_webview,
+                            &window,
+                            &tabs,
+                            &storage,
+                            &adblocker,
+                            &settings,
+                            &mut find_state,
+                            &downloads,
+                        );
+                    }
+                }
+                AppEvent::ShutdownReady { cleared } => {
+                    if cleared {
+                        profile::set_site_data_clear_pending(&profile_ctx.data_dir, false);
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
                 AppEvent::SelfTestTimeout => {
                     if selftest_mode && selftest_active {
                         eprintln!("FAIL: self-test timed out after 25s");
@@ -2877,6 +3675,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
             },
+            // The WebView2 browser processes still hold files in the temporary profile until
+            // shortly after this process exits; a detached helper deletes it then.
+            Event::LoopDestroyed if profile_ctx.is_private() => {
+                if let Err(err) = profile::spawn_cleanup_helper(&profile_ctx.data_dir) {
+                    eprintln!("[ember] failed to start private data cleanup: {err}");
+                }
+            }
             _ => {}
         }
     });
@@ -2893,6 +3698,191 @@ fn collapse_overlay_from_host(
         let _ = chrome_webview
             .evaluate_script("if(window.closeSuggestions){window.closeSuggestions('host_event');}");
     }
+}
+
+/// Pushes the current custom theme CSS into the chrome webview (`window.__emberSetCustomTheme`)
+/// and the animated wallpaper config (`window.__emberSetWallpaper`).
+fn apply_custom_theme_to_chrome(chrome_webview: &WebView) {
+    let css = crate::theme::current().chrome_css();
+    let mut script = String::from(
+        "if(typeof window.__emberSetCustomTheme==='function'){window.__emberSetCustomTheme(",
+    );
+    push_js_quoted(&mut script, &css);
+    script.push_str(");}");
+    push_wallpaper_call(&mut script, &crate::theme::chrome_wallpaper_json());
+    let _ = chrome_webview.evaluate_script(&script);
+}
+
+/// The light/dark preference in effect: the custom theme's mode when it sets light or dark,
+/// otherwise the Settings choice.
+fn effective_theme_pref(settings_pref: ThemePreference) -> ThemePreference {
+    resolve_theme_pref(settings_pref, crate::theme::current().dark_override())
+}
+
+fn resolve_theme_pref(
+    settings_pref: ThemePreference,
+    dark_override: Option<bool>,
+) -> ThemePreference {
+    match dark_override {
+        Some(true) => ThemePreference::Dark,
+        Some(false) => ThemePreference::Light,
+        None => settings_pref,
+    }
+}
+
+/// Switches the window frame, the toolbar and every live tab to `pref` (light/dark).
+fn apply_light_dark(
+    window: &Window,
+    chrome_webview: &WebView,
+    tabs: &TabManager,
+    pref: ThemePreference,
+) {
+    ui::apply_theme_preference(window, pref);
+    ui::apply_webview_theme(chrome_webview, pref);
+    let content_bg = ui::theme_background_rgba(pref, window);
+    tabs.for_each_webview(|wv| {
+        ui::apply_webview_theme(wv, pref);
+        let _ = wv.set_background_color(content_bg);
+    });
+}
+
+/// Pushes the current custom theme into the chrome and into every open internal `ember://` page
+/// that has a live WebView, so the toolbar, New Tab, Settings, etc. all update together.
+/// Suspended or not-yet-created tabs need nothing: they render with the current theme.
+fn apply_custom_theme_everywhere(
+    chrome_webview: &WebView,
+    tabs: &TabManager,
+    reduced_motion: bool,
+) {
+    apply_custom_theme_to_chrome(chrome_webview);
+    let theme = crate::theme::current();
+    let script = custom_theme_page_script(
+        &theme.page_css(),
+        &crate::theme::page_wallpaper_json(reduced_motion),
+    );
+    tabs.for_each_tab_with_webview(|tab, webview| {
+        if pages::is_internal_url(&tab.url) {
+            let _ = webview.evaluate_script(&script);
+        }
+    });
+}
+
+/// Script that applies page CSS and the page wallpaper config to an internal page. Both hooks
+/// are guarded: every internal page carries the wallpaper runtime (which defines them), but a
+/// page still loading may not have them yet; it renders with the current theme anyway.
+fn custom_theme_page_script(page_css: &str, wallpaper_json: &str) -> String {
+    let mut script = String::from(
+        "if(typeof window.__emberSetCustomTheme==='function'){window.__emberSetCustomTheme(",
+    );
+    push_js_quoted(&mut script, page_css);
+    script.push_str(");}");
+    push_wallpaper_call(&mut script, wallpaper_json);
+    script
+}
+
+/// How often the OS foreground window is checked while an animated wallpaper is set to pause
+/// when Ember is not in front.
+const FOCUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Rate limiter for the foreground-window check done on event loop wake-ups.
+#[derive(Default)]
+struct FocusPoll {
+    last: Option<Instant>,
+}
+
+impl FocusPoll {
+    /// Returns true (and records `now`) when the last check is at least 250 ms old.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = self
+            .last
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(250));
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+}
+
+/// Whether the window counts as focused for wallpaper pausing: a focus event, or (where the OS
+/// can tell) the window or one of its child WebViews being the foreground window.
+fn effective_focus(event_focused: bool, foreground: Option<bool>) -> bool {
+    match foreground {
+        Some(fg) => fg,
+        None => event_focused,
+    }
+}
+
+/// Appends a guarded `window.__emberSetWallpaper(<config>)` call. `config_json` is built by
+/// `theme` from validated values with `<`, `>` and quotes escaped.
+fn push_wallpaper_call(script: &mut String, config_json: &str) {
+    script
+        .push_str("if(typeof window.__emberSetWallpaper==='function'){window.__emberSetWallpaper(");
+    script.push_str(config_json);
+    script.push_str(");}");
+}
+
+/// Logical height of the whole window client area (toolbar + page), used to lay the video
+/// wallpaper out as one seamless frame. Stored by the event loop on every resize.
+fn window_logical_height() -> f64 {
+    f64::from_bits(WINDOW_LOGICAL_HEIGHT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+static WINDOW_LOGICAL_HEIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn store_window_logical_height(window: &Window) {
+    let scale = window.scale_factor();
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let h = (f64::from(window.inner_size().height) / scale).round();
+    WINDOW_LOGICAL_HEIGHT.store(h.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells the chrome and every open internal page whether the window is
+/// focused / minimized, so animated wallpapers, videos and particles pause.
+fn signal_wallpaper_host(
+    chrome_webview: &WebView,
+    tabs: &TabManager,
+    focused: bool,
+    minimized: bool,
+) {
+    let win_h = window_logical_height();
+    let script = format!(
+        "if(typeof window.__emberWallpaperHost==='function'){{window.__emberWallpaperHost({{focused:{focused},minimized:{minimized},winH:{win_h}}});}}"
+    );
+    let _ = chrome_webview.evaluate_script(&script);
+    // Every open internal page gets it (not just the active one), so a page that becomes
+    // active later does not keep a stale "unfocused" state. Hidden pages stay paused anyway.
+    tabs.for_each_tab_with_webview(|tab, webview| {
+        if pages::is_internal_url(&tab.url) {
+            let _ = webview.evaluate_script(&script);
+        }
+    });
+}
+
+/// Reports a wallpaper upload step back to the theme editor
+/// (`window.__emberWallpaperUpload(stage, ok, detail)`).
+fn reply_wallpaper_upload(
+    tabs: &TabManager,
+    tab_id: usize,
+    stage: &str,
+    result: Result<String, String>,
+) {
+    let Some(webview) = tabs.get_tab(tab_id).and_then(|t| t.webview.as_ref()) else {
+        return;
+    };
+    let mut script = String::from(
+        "if(typeof window.__emberWallpaperUpload==='function'){window.__emberWallpaperUpload(",
+    );
+    push_js_quoted(&mut script, stage);
+    let (ok, detail) = match &result {
+        Ok(v) => ("true", v.as_str()),
+        Err(e) => ("false", e.as_str()),
+    };
+    script.push(',');
+    script.push_str(ok);
+    script.push(',');
+    push_js_quoted(&mut script, detail);
+    script.push_str(");}");
+    let _ = webview.evaluate_script(&script);
 }
 
 fn push_js_quoted(out: &mut String, s: &str) {
@@ -3016,6 +4006,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_resolve_theme_pref_custom_mode_overrides_settings() {
+        use ThemePreference::{Dark, Light, System};
+        assert_eq!(resolve_theme_pref(System, Some(true)), Dark);
+        assert_eq!(resolve_theme_pref(Dark, Some(false)), Light);
+        assert_eq!(resolve_theme_pref(Light, None), Light);
+        assert_eq!(resolve_theme_pref(System, None), System);
+    }
+
+    #[test]
+    fn test_focus_poll_rate_limits_checks() {
+        let mut poll = FocusPoll::default();
+        let t0 = Instant::now();
+        assert!(poll.due(t0));
+        assert!(!poll.due(t0 + Duration::from_millis(100)));
+        assert!(poll.due(t0 + Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn test_effective_focus_prefers_foreground_state() {
+        // Focus moved into a child WebView: tao says unfocused, but Ember is still in front.
+        assert!(effective_focus(false, Some(true)));
+        // Another app is in front.
+        assert!(!effective_focus(true, Some(false)));
+        // Platforms that cannot tell fall back to the event.
+        assert!(effective_focus(true, None));
+        assert!(!effective_focus(false, None));
+    }
+
+    #[test]
+    fn test_custom_theme_page_script_sets_css_and_wallpaper() {
+        let script = custom_theme_page_script("body{color:\"red\"}", "{\"active\":true}");
+        assert!(script.contains("typeof window.__emberSetCustomTheme==='function'"));
+        assert!(script.contains("window.__emberSetCustomTheme(\"body{color:\\\"red\\\"}\")"));
+        assert!(script.contains("window.__emberSetWallpaper({\"active\":true})"));
+    }
+
+    #[test]
     fn test_parse_selftest_report_extracts_items_and_counts() {
         let json = r#"{"items":[{"name":"UI scripts initialized without errors","pass":true,"detail":"ok"},{"name":"DOM tab count equals Rust tab count","pass":false,"detail":"mismatch {0}"}],"domCount":2,"allDomCount":2}"#;
         let parsed = parse_selftest_report(json);
@@ -3033,5 +4060,64 @@ mod tests {
         let rebuilt = build_selftest_report_json(&parsed.items);
         assert!(rebuilt.contains("\"pass\":true"));
         assert!(rebuilt.contains("\"pass\":false"));
+    }
+
+    #[test]
+    fn test_find_state_resets_on_tab_switch() {
+        let mut fs = FindState {
+            is_open: true,
+            query: String::from("needle"),
+            active_match: 2,
+            total_matches: 7,
+        };
+        // Same tab: untouched.
+        assert!(!reset_find_state_for_tab_change(&mut fs, 3, 3));
+        assert!(fs.is_open);
+        assert_eq!(fs.total_matches, 7);
+        // Different tab: closed and counts cleared; caller must clear old highlights.
+        assert!(reset_find_state_for_tab_change(&mut fs, 3, 4));
+        assert!(!fs.is_open);
+        assert_eq!((fs.active_match, fs.total_matches), (0, 0));
+        // Nothing open: switching needs no highlight clearing.
+        assert!(!reset_find_state_for_tab_change(&mut fs, 4, 5));
+    }
+
+    #[test]
+    fn test_blocked_notice_html_escapes_url() {
+        let html = blocked_notice_html("https://ads.example/<script>alert('x')</script>&a=\"1\"");
+        assert!(html.contains("<title>Blocked</title>"));
+        assert!(!html.contains("<script>"));
+        assert!(
+            html.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;a=&quot;1&quot;")
+        );
+    }
+
+    #[test]
+    fn test_open_input_in_new_tab_normalizes() {
+        let mut tabs = TabManager::new(Duration::from_secs(60));
+        let id = open_input_in_new_tab(&mut tabs, "example.com", SearchEngine::DuckDuckGo, true);
+        assert_eq!(
+            tabs.get_tab(id).map(|t| t.url.as_str()),
+            Some("https://example.com")
+        );
+        let settings_id = open_input_in_new_tab(
+            &mut tabs,
+            "ember://settings",
+            SearchEngine::DuckDuckGo,
+            true,
+        );
+        let again = open_input_in_new_tab(
+            &mut tabs,
+            "EMBER://settings/",
+            SearchEngine::DuckDuckGo,
+            true,
+        );
+        assert_eq!(settings_id, again);
+        let bg = open_input_in_new_tab(&mut tabs, "", SearchEngine::DuckDuckGo, false);
+        assert_eq!(
+            tabs.get_tab(bg).map(|t| t.url.as_str()),
+            Some("ember://newtab")
+        );
+        assert_eq!(tabs.active_tab_id(), settings_id);
     }
 }

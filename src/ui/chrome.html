@@ -137,6 +137,22 @@
     background: var(--toolbar-bg);
   }
 
+  /* Animated wallpaper layers (custom themes). Hidden unless the theme uses them; they sit
+     behind the tab strip / toolbar inside the .chrome-shell stacking context. */
+  .ember-wp,
+  .ember-wp-fx {
+    display: none;
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .ember-wp-fx {
+    width: 100%;
+    height: 100%;
+  }
+
   /* Integrated Title Bar + Tab Strip (38px) */
   .tab-strip {
     display: flex;
@@ -232,7 +248,7 @@
     flex-shrink: 0;
     padding: 0;
     margin: 0;
-    border-radius: 8px 8px 0 0;
+    border-radius: var(--radius-tab, 8px) var(--radius-tab, 8px) 0 0;
     background: var(--tab-inactive-bg);
     color: var(--text-secondary);
     cursor: default;
@@ -675,7 +691,7 @@
     height: 32px;
     margin: 0 4px;
     padding: 0 4px 0 12px;
-    border-radius: 16px;
+    border-radius: var(--radius-omnibox, 16px);
     background: var(--omnibox-bg);
     border: 1.5px solid transparent;
     transition: border-color 0.12s ease, background-color 0.12s ease;
@@ -688,7 +704,7 @@
   }
 
   .omnibox-wrapper.dropdown-open {
-    border-radius: 16px 16px 0 0;
+    border-radius: var(--radius-omnibox, 16px) var(--radius-omnibox, 16px) 0 0;
     border-bottom-color: transparent;
     background: var(--omnibox-focus-bg);
     border-color: var(--accent);
@@ -1013,7 +1029,7 @@
     background: var(--dropdown-bg);
     border: 1.5px solid var(--dropdown-border);
     border-top: 1px solid var(--divider);
-    border-radius: 0 0 16px 16px;
+    border-radius: 0 0 var(--radius-omnibox, 16px) var(--radius-omnibox, 16px);
     box-shadow: var(--dropdown-shadow);
     padding: 4px 0 8px 0;
     max-height: 360px;
@@ -1111,7 +1127,7 @@
     width: 248px;
     background: var(--dropdown-bg);
     border: 1px solid var(--dropdown-border);
-    border-radius: 12px;
+    border-radius: var(--radius-menu, 12px);
     box-shadow: var(--dropdown-shadow);
     padding: 6px 0;
     opacity: 0;
@@ -1229,6 +1245,8 @@
 </head>
 <body>
   <div class="chrome-shell">
+    <div id="ember-wp" class="ember-wp" aria-hidden="true"></div>
+    <canvas id="ember-wp-fx" class="ember-wp-fx" aria-hidden="true"></canvas>
     <div id="tab-strip" class="tab-strip">
       <button id="tab-scroll-left" class="tab-scroll-btn" title="Scroll tabs left" aria-label="Scroll tabs left">
         <svg viewBox="0 0 24 24"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
@@ -1240,6 +1258,7 @@
       <button id="new-tab-btn" class="new-tab-btn" title="New tab (Ctrl+T)" aria-label="New tab">
         <svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>
       </button>
+      <span id="profile-badge" hidden style="align-self:center;flex-shrink:0;margin:-6px 6px 0;padding:2px 8px;border-radius:9px;font-weight:600;line-height:16px;background:var(--text-primary);color:var(--toolbar-bg);opacity:0.8;pointer-events:none;white-space:nowrap;max-width:160px;overflow:hidden;text-overflow:ellipsis"></span>
       <div id="titlebar-drag-space" class="titlebar-drag-space"></div>
       <div class="window-controls">
         <button id="win-min-btn" class="win-btn" title="Minimize" aria-label="Minimize">
@@ -1340,6 +1359,8 @@
   <div id="menu-dropdown" role="menu" aria-label="Ember menu">
     <button class="menu-item" data-menu-action="new_tab" role="menuitem"><span>New tab</span><span class="menu-shortcut">Ctrl+T</span></button>
     <button class="menu-item" data-menu-action="new_window" role="menuitem"><span>New window</span><span class="menu-shortcut">Ctrl+N</span></button>
+    <button class="menu-item" data-menu-action="new_private_window" role="menuitem"><span>New private window</span><span class="menu-shortcut">Ctrl+Shift+N</span></button>
+    <div id="menu-profiles" hidden></div>
     <div class="menu-divider"></div>
     <div class="menu-zoom-row">
       <span>Zoom</span>
@@ -2333,6 +2354,10 @@
           e.preventDefault();
           if (activePopupKind !== null) closeSuggestions("tab_switch");
           sendIpc(e.shiftKey ? "prev_tab" : "next_tab");
+        } else if (e.shiftKey && key === "n") {
+          e.preventDefault();
+          if (activePopupKind !== null) closeSuggestions("menu_action");
+          sendIpc("new_private_window");
         } else if (e.shiftKey && key === "t") {
           e.preventDefault();
           if (activePopupKind !== null) closeSuggestions("tab_switch");
@@ -2404,7 +2429,24 @@
         INACTIVE_CLOSE_HIDE_WIDTH: 56
       });
       const TAB_ANIM_DURATION = TAB_LAYOUT_CONSTANTS.ANIM_DURATION;
-      const TAB_MAX_WIDTH = TAB_LAYOUT_CONSTANTS.MAX_WIDTH;
+      let TAB_MAX_WIDTH = TAB_LAYOUT_CONSTANTS.MAX_WIDTH;
+      // Custom themes may override --tab-max-width; read it whenever the theme changes.
+      function refreshThemeTabMaxWidth() {
+        const raw = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--tab-max-width"));
+        TAB_MAX_WIDTH = Number.isFinite(raw) && raw >= 100 && raw <= 400 ? raw : TAB_LAYOUT_CONSTANTS.MAX_WIDTH;
+      }
+      refreshThemeTabMaxWidth();
+      window.__emberSetCustomTheme = function (css) {
+        let el = document.getElementById("ember-custom-theme");
+        if (!el) {
+          el = document.createElement("style");
+          el.id = "ember-custom-theme";
+          document.head.appendChild(el);
+        }
+        el.textContent = typeof css === "string" ? css : "";
+        refreshThemeTabMaxWidth();
+        window.dispatchEvent(new Event("resize"));
+      };
       const TAB_MIN_WIDTH = TAB_LAYOUT_CONSTANTS.MIN_WIDTH;
       const TAB_GAP = TAB_LAYOUT_CONSTANTS.GAP;
 
@@ -3606,6 +3648,10 @@
 
         if (currentState.findOpen) {
           findBar.classList.add("open");
+        } else if (prevActiveId && prevActiveId !== currentState.activeTabId) {
+          // Find state is per tab: the host resets it on tab switches, so close the bar
+          // instead of showing the previous tab's query/counts.
+          findBar.classList.remove("open");
         }
         findCount.textContent = (currentState.findActive || 0) + "/" + (currentState.findTotal || 0);
 
@@ -3949,6 +3995,16 @@
           }
         }
 
+        // A popup is only user-visible once it is revealed (`.open.visible`, i.e. opacity 1)
+        // and laid out inside the expanded Chrome UI viewport.
+        function isPopupShown(el) {
+          if (!el || !el.classList.contains("open") || !el.classList.contains("visible")) {
+            return false;
+          }
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.bottom <= window.innerHeight;
+        }
+
         function getActiveTabUrl() {
           if (!currentState || !Array.isArray(currentState.tabs)) return "";
           const active = currentState.tabs.find(function (t) {
@@ -4011,6 +4067,9 @@
           });
 
           // 3. Omnibox returns suggestions for a known history entry
+          // Let the previous navigation's first-paint / 300ms reveal fallback finish first, so
+          // the page reveal can't race the omnibox focus below.
+          await sleep(400);
           omnibox.focus();
           ensureOmniboxFocusSynced();
           await sleep(30);
@@ -4043,7 +4102,7 @@
           // 4. Popup opens and closes (omnibox overlay + three-dot menu overlay)
           popupOpened = await waitUntil(function () {
             return activePopupKind === "omnibox"
-              && omniboxDropdown.classList.contains("open")
+              && isPopupShown(omniboxDropdown)
               && overlayExpanded
               && window.innerHeight > 120;
           }, 1200);
@@ -4051,11 +4110,12 @@
             menuBtn.click();
             popupOpened = await waitUntil(function () {
               return activePopupKind === "menu"
-                && menuDropdown.classList.contains("open")
+                && isPopupShown(menuDropdown)
                 && overlayExpanded
                 && window.innerHeight > 120;
             }, 1500);
           }
+          const openInnerHeight = window.innerHeight;
           await sleep(80);
           closeSuggestions("selftest");
           omnibox.blur();
@@ -4072,7 +4132,7 @@
             menuBtn.click();
             const menuOpened = await waitUntil(function () {
               return activePopupKind === "menu"
-                && menuDropdown.classList.contains("open")
+                && isPopupShown(menuDropdown)
                 && overlayScrim.classList.contains("open")
                 && overlayExpanded
                 && window.innerHeight > 120;
@@ -4090,7 +4150,12 @@
           results.push({
             name: "popup opens and closes",
             pass: popupOpened && popupClosed && menuToggleOk,
-            detail: "opened=" + popupOpened + " closed=" + popupClosed + " menuToggleOk=" + menuToggleOk + " innerHeight=" + window.innerHeight
+            detail:
+              "opened=" + popupOpened +
+              " closed=" + popupClosed +
+              " menuToggleOk=" + menuToggleOk +
+              " openInnerHeight=" + openInnerHeight +
+              " innerHeight=" + window.innerHeight
           });
 
           // 5. A tab opens with an animation
@@ -4323,7 +4388,7 @@
               return (
                 overlayExpanded &&
                 activePopupKind === "omnibox" &&
-                omniboxDropdown.classList.contains("open") &&
+                isPopupShown(omniboxDropdown) &&
                 overlayScrim.classList.contains("open") &&
                 window.innerHeight > 120
               );
@@ -4340,6 +4405,40 @@
                 isToolbarHeightRestored()
               );
             }, 1500);
+          }
+
+          // Host round-trip + focus tracking. Close paths that make the host switch tabs or
+          // navigate also move OS focus to the page WebView and back, and push a new tab state;
+          // all of that lands asynchronously. Without waiting for it, those late blur /
+          // state-sync events close the NEXT cycle's freshly opened popup (a real, correct
+          // close, but attributed to the wrong cycle).
+          let hostCollapseAcks = 0;
+          let lastFocusChangeAt = performance.now();
+          const prevOnOverlayCollapsed = window.__emberOnOverlayCollapsed;
+          window.__emberOnOverlayCollapsed = function () {
+            hostCollapseAcks += 1;
+            if (typeof prevOnOverlayCollapsed === "function") {
+              prevOnOverlayCollapsed();
+            }
+          };
+          function noteFocusChange() {
+            lastFocusChangeAt = performance.now();
+          }
+          window.addEventListener("focus", noteFocusChange, true);
+          window.addEventListener("blur", noteFocusChange, true);
+
+          async function settleHostSideEffects(acksBeforeTrigger) {
+            // The trigger's own close sent one overlay_shrink; this probe sends a second. The
+            // host handles IPC in order, so once both acks are back every host-side effect of
+            // the trigger (tab switch, navigation, focus moves, state sync) has been issued.
+            sendIpc("overlay_shrink:selftest_settle");
+            const acked = await waitUntil(function () {
+              return hostCollapseAcks >= acksBeforeTrigger + 2;
+            }, 1500);
+            const quiet = await waitUntil(function () {
+              return performance.now() - lastFocusChangeAt >= 40;
+            }, 1000);
+            return acked && quiet;
           }
 
           const CYCLES_PER_PATH = 50;
@@ -4387,7 +4486,15 @@
             {
               name: "omnibox_blur",
               trigger: function () {
+                const pageHadFocus = document.hasFocus();
                 omnibox.blur();
+                // Chromium/WebView2 does not dispatch focus/blur events while the page itself
+                // lacks OS focus (e.g. the window is not foreground), so blur() would only move
+                // activeElement and the popup would linger until the 300ms omnibox watchdog.
+                // Deliver the blur event a real focus loss produces so the same handler runs.
+                if (!pageHadFocus && activePopupKind !== null) {
+                  omnibox.dispatchEvent(new FocusEvent("blur"));
+                }
               }
             },
             {
@@ -4414,6 +4521,7 @@
             },
             {
               name: "tab_switch",
+              hostSideEffects: true,
               trigger: function () {
                 window.dispatchEvent(
                   new KeyboardEvent("keydown", {
@@ -4427,6 +4535,7 @@
             },
             {
               name: "navigation_start",
+              hostSideEffects: true,
               trigger: function () {
                 window.dispatchEvent(
                   new KeyboardEvent("keydown", {
@@ -4440,6 +4549,7 @@
             },
             {
               name: "suggestion_click",
+              hostSideEffects: true,
               trigger: function () {
                 const row = omniboxDropdown.querySelector(".omnibox-item");
                 if (row) {
@@ -4460,9 +4570,11 @@
             for (let iter = 0; iter < CYCLES_PER_PATH; iter += 1) {
               const expanded = await openStressOverlayCycle();
               if (!expanded) break;
+              const acksBeforeTrigger = hostCollapseAcks;
               path.trigger();
               const shrunk = await verifyShrinkRestored();
               if (!shrunk) break;
+              if (path.hostSideEffects && !(await settleHostSideEffects(acksBeforeTrigger))) break;
               okCount += 1;
             }
             pathSummaries.push(path.name + "=" + okCount + "/" + CYCLES_PER_PATH);
@@ -4470,6 +4582,9 @@
               allPathsPassed = false;
             }
           }
+          window.removeEventListener("focus", noteFocusChange, true);
+          window.removeEventListener("blur", noteFocusChange, true);
+          window.__emberOnOverlayCollapsed = prevOnOverlayCollapsed;
 
           // Idempotent double-close check while collapsed
           closeSuggestions("idempotent_first");
@@ -4670,6 +4785,43 @@
       if (uiModulesFailed.length === 0) {
         sendIpc("ui_ready");
       }
+    })();
+  </script>
+  <script>
+    // Profile / private window badge and the profile entries of the menu.
+    // `window.__emberProfile` is installed by the host before this document's scripts run.
+    (function () {
+      window.__emberApplyProfile = function () {
+        const info = window.__emberProfile || {};
+        const badge = document.getElementById("profile-badge");
+        if (badge) {
+          badge.textContent = typeof info.badge === "string" ? info.badge : "";
+          badge.hidden = !info.badge;
+          badge.title = info.private ? "Private window: history, cookies and site data are deleted when it closes" : "Profile: " + (info.name || "");
+        }
+        const box = document.getElementById("menu-profiles");
+        if (!box) return;
+        box.textContent = "";
+        const others = (Array.isArray(info.profiles) ? info.profiles : []).filter(function (n) {
+          return typeof n === "string" && n.toLowerCase() !== String(info.name || "").toLowerCase();
+        });
+        box.hidden = others.length === 0;
+        if (box.hidden) return;
+        const divider = document.createElement("div");
+        divider.className = "menu-divider";
+        box.appendChild(divider);
+        others.forEach(function (name) {
+          const item = document.createElement("button");
+          item.className = "menu-item";
+          item.setAttribute("role", "menuitem");
+          item.dataset.menuAction = "open_profile:" + name;
+          const label = document.createElement("span");
+          label.textContent = "Open profile: " + name;
+          item.appendChild(label);
+          box.appendChild(item);
+        });
+      };
+      window.__emberApplyProfile();
     })();
   </script>
 </body>
